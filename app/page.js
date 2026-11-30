@@ -52,27 +52,32 @@ export default function Home() {
     return () => stopCamera();
   }, [stopCamera]);
 
-  // ---------------- BACKGROUND REMOVAL ----------------
-  const removeBackground = async (dataUrl) => {
+  // ---------------- CLIENT-SIDE BACKGROUND REMOVAL ----------------
+  const removeBg = async (dataUrl) => {
     setProcessingBg(true);
-    setStatus("Removing background... (first run may take a few seconds)");
+    setStatus("Loading AI model & removing background... (first run may take 10-20s)");
     try {
-      const res = await fetch("/api/remove-bg", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ image: dataUrl }),
+      // Dynamic import keeps this heavy client-only library out of the server bundle
+      const { removeBackground } = await import("@imgly/background-removal");
+
+      const blob = await removeBackground(dataUrl, {
+        progress: (key, current, total) => {
+          setStatus(`Processing: ${key} (${current}/${total})`);
+        },
       });
-      const json = await res.json();
-      if (json.image) {
-        setCapturedDataUrl(json.image);
+
+      // Convert result blob back to a data URL so the rest of the app works unchanged
+      const reader = new FileReader();
+      reader.onload = () => {
+        setCapturedDataUrl(reader.result);
         setStatus("Background removed ✅. Set target size and click Resize.");
-      } else {
-        setStatus("Background removal failed: " + (json.error || "unknown error"));
-      }
+        setProcessingBg(false);
+      };
+      reader.readAsDataURL(blob);
     } catch (err) {
       setStatus("Background removal error: " + err.message);
+      setProcessingBg(false);
     }
-    setProcessingBg(false);
   };
 
   // ---------------- CAPTURE PHOTO ----------------
@@ -95,7 +100,7 @@ export default function Home() {
     setCapturedDataUrl(dataUrl);
 
     if (bgRemoval) {
-      await removeBackground(dataUrl);
+      await removeBg(dataUrl);
     } else {
       setStatus("Photo captured. Set a target size and click Resize.");
     }
@@ -122,7 +127,7 @@ export default function Home() {
         setCapturedDataUrl(dataUrl);
 
         if (bgRemoval) {
-          await removeBackground(dataUrl);
+          await removeBg(dataUrl);
         } else {
           setStatus("Image selected. Set a target size and click Resize.");
         }
