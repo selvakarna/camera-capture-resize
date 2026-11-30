@@ -4,7 +4,7 @@ import { useRef, useState, useCallback, useEffect } from "react";
 
 export default function Home() {
   const videoRef = useRef(null);
-  const canvasRef = useRef(null); // holds the currently captured/selected full-res image
+  const canvasRef = useRef(null);
   const fileInputRef = useRef(null);
 
   const [streaming, setStreaming] = useState(false);
@@ -13,10 +13,15 @@ export default function Home() {
   const [targetUnit, setTargetUnit] = useState("KB");
   const [compressedBlob, setCompressedBlob] = useState(null);
   const [compressedUrl, setCompressedUrl] = useState(null);
+  const [finalDimensions, setFinalDimensions] = useState(null);
   const [status, setStatus] = useState("");
   const [working, setWorking] = useState(false);
 
-  // Start camera
+  // Background removal states
+  const [bgRemoval, setBgRemoval] = useState(false);
+  const [processingBg, setProcessingBg] = useState(false);
+
+  // ---------------- CAMERA CONTROLS ----------------
   const startCamera = useCallback(async () => {
     try {
       setStatus("");
@@ -44,11 +49,34 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    return () => stopCamera(); // cleanup on unmount
+    return () => stopCamera();
   }, [stopCamera]);
 
-  // Capture a frame from the live video into the canvas
-  const capturePhoto = () => {
+  // ---------------- BACKGROUND REMOVAL ----------------
+  const removeBackground = async (dataUrl) => {
+    setProcessingBg(true);
+    setStatus("Removing background... (first run may take a few seconds)");
+    try {
+      const res = await fetch("/api/remove-bg", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: dataUrl }),
+      });
+      const json = await res.json();
+      if (json.image) {
+        setCapturedDataUrl(json.image);
+        setStatus("Background removed ✅. Set target size and click Resize.");
+      } else {
+        setStatus("Background removal failed: " + (json.error || "unknown error"));
+      }
+    } catch (err) {
+      setStatus("Background removal error: " + err.message);
+    }
+    setProcessingBg(false);
+  };
+
+  // ---------------- CAPTURE PHOTO ----------------
+  const capturePhoto = async () => {
     const video = videoRef.current;
     if (!video || !video.videoWidth) {
       setStatus("Camera not ready yet.");
@@ -60,42 +88,57 @@ export default function Home() {
     const ctx = canvas.getContext("2d");
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
     const dataUrl = canvas.toDataURL("image/png");
-    setCapturedDataUrl(dataUrl);
+
     setCompressedBlob(null);
     setCompressedUrl(null);
-    setStatus("Photo captured. Set a target size and click Resize.");
+    setFinalDimensions(null);
+    setCapturedDataUrl(dataUrl);
+
+    if (bgRemoval) {
+      await removeBackground(dataUrl);
+    } else {
+      setStatus("Photo captured. Set a target size and click Resize.");
+    }
   };
 
-  // Handle picking an existing image file from device
+  // ---------------- SELECT FILE FROM DEVICE ----------------
   const handleFileSelect = (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
     reader.onload = (ev) => {
       const img = new Image();
-      img.onload = () => {
+      img.onload = async () => {
         const canvas = canvasRef.current;
         canvas.width = img.width;
         canvas.height = img.height;
         const ctx = canvas.getContext("2d");
         ctx.drawImage(img, 0, 0);
-        setCapturedDataUrl(canvas.toDataURL("image/png"));
+        const dataUrl = canvas.toDataURL("image/png");
+
         setCompressedBlob(null);
         setCompressedUrl(null);
-        setStatus("Image selected. Set a target size and click Resize.");
+        setFinalDimensions(null);
+        setCapturedDataUrl(dataUrl);
+
+        if (bgRemoval) {
+          await removeBackground(dataUrl);
+        } else {
+          setStatus("Image selected. Set a target size and click Resize.");
+        }
       };
       img.src = ev.target.result;
     };
     reader.readAsDataURL(file);
   };
 
-  // Convert target size to bytes
+  // ---------------- TARGET SIZE HELPERS ----------------
   const getTargetBytes = () => {
     const n = Number(targetSize) || 0;
     return targetUnit === "MB" ? n * 1024 * 1024 : n * 1024;
   };
 
-  // Binary-search quality to hit target byte size; shrink dimensions if needed
+  // ---------------- COMPRESS / RESIZE TO TARGET ----------------
   const compressToTarget = async () => {
     if (!capturedDataUrl) {
       setStatus("Capture or select a photo first.");
@@ -111,16 +154,24 @@ export default function Home() {
       return;
     }
 
-    // Load the full-res captured image into an Image object
     const img = new Image();
-    img.src = capturedDataUrl;
-    await new Promise((res) => (img.onload = res));
+    await new Promise((res) => {
+      img.onload = res;
+      img.src = capturedDataUrl;
+    });
 
-    let scale = 1;
+    // Rough heuristic: 3 bytes per pixel for RGB raw estimate
+    const rawEstimate = img.width * img.height * 3;
+
+    // Initial scale estimate so resolution shrinks proportionally to target
+    let scale = Math.min(1, Math.sqrt(targetBytes / rawEstimate) * 2.2);
+    scale = Math.max(scale, 0.05);
+
     let finalBlob = null;
+    let finalW = img.width;
+    let finalH = img.height;
 
-    // Try up to a few dimension-scale passes; each pass binary-searches quality
-    for (let attempt = 0; attempt < 6; attempt++) {
+    for (let attempt = 0; attempt < 8; attempt++) {
       const w = Math.max(1, Math.round(img.width * scale));
       const h = Math.max(1, Math.round(img.height * scale));
 
@@ -150,17 +201,16 @@ export default function Home() {
 
       if (bestBlob) {
         finalBlob = bestBlob;
-        break; // hit target at this scale
+        finalW = w;
+        finalH = h;
+        break;
       }
 
-      // Even lowest quality too big at this size -> shrink dimensions and retry
       scale *= 0.75;
     }
 
     if (!finalBlob) {
-      setStatus(
-        "Could not reach target size even after shrinking. Try a larger target."
-      );
+      setStatus("Could not reach target size even after shrinking. Try a larger target.");
       setWorking(false);
       return;
     }
@@ -168,12 +218,14 @@ export default function Home() {
     setCompressedBlob(finalBlob);
     const url = URL.createObjectURL(finalBlob);
     setCompressedUrl(url);
+    setFinalDimensions({ w: finalW, h: finalH });
     setStatus(
-      `Done. Final size: ${(finalBlob.size / 1024).toFixed(1)} KB (target: ${targetSize} ${targetUnit}).`
+      `Done. Final size: ${(finalBlob.size / 1024).toFixed(1)} KB, Resolution: ${finalW}×${finalH} (target: ${targetSize} ${targetUnit}).`
     );
     setWorking(false);
   };
 
+  // ---------------- DOWNLOAD ----------------
   const downloadImage = () => {
     if (!compressedBlob) return;
     const a = document.createElement("a");
@@ -184,21 +236,34 @@ export default function Home() {
     a.remove();
   };
 
+  // ---------------- UI ----------------
   return (
     <div className="container">
       <h1>📷 Live Camera Capture & Resize</h1>
       <p className="subtitle">
-        Capture from camera or pick a photo, set a target size in KB/MB, then download.
+        Capture from camera or pick a photo, optionally remove background, set a target size in KB/MB, then download.
       </p>
 
       <div className="card">
         <video ref={videoRef} playsInline muted></video>
+
+        <label className="toggle-row">
+          <input
+            type="checkbox"
+            checked={bgRemoval}
+            onChange={(e) => setBgRemoval(e.target.checked)}
+          />
+          Remove Background after capture
+        </label>
+
         <div className="row">
           {!streaming ? (
             <button onClick={startCamera}>Start Camera</button>
           ) : (
             <>
-              <button onClick={capturePhoto}>Capture Photo</button>
+              <button onClick={capturePhoto} disabled={processingBg}>
+                {processingBg ? "Processing..." : "Capture Photo"}
+              </button>
               <button className="danger" onClick={stopCamera}>
                 Stop Camera
               </button>
@@ -207,6 +272,7 @@ export default function Home() {
           <button
             className="secondary"
             onClick={() => fileInputRef.current?.click()}
+            disabled={processingBg}
           >
             Select Photo from Device
           </button>
@@ -220,7 +286,6 @@ export default function Home() {
         </div>
       </div>
 
-      {/* Hidden working canvas used for capture */}
       <canvas ref={canvasRef} style={{ display: "none" }}></canvas>
 
       {capturedDataUrl && (
@@ -261,6 +326,11 @@ export default function Home() {
         <div className="card">
           <span className="label">Resized Result</span>
           <img className="preview" src={compressedUrl} alt="resized" />
+          {finalDimensions && (
+            <p className="sizeInfo">
+              Resolution: {finalDimensions.w} × {finalDimensions.h}px
+            </p>
+          )}
           <div className="row">
             <button onClick={downloadImage}>⬇ Download</button>
           </div>
